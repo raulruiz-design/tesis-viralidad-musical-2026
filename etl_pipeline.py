@@ -1,5 +1,4 @@
 import os
-import io
 import time
 import tempfile
 from datetime import datetime, timezone
@@ -54,8 +53,47 @@ def extraer_features_acusticas(preview_url: str) -> dict | None:
             os.remove(tmp_path)
 
 
-def obtener_lanzamientos_itunes(terminos: list[str], limite_por_termino: int = 25) -> list[dict]:
-    """Consulta canciones recientes en iTunes Search API (abierta, sin bloqueos en nube)."""
+def obtener_top_charts_activos(paises: list[str] = ["us", "pe", "mx"], limite: int = 100) -> dict[str, dict]:
+    """Obtiene el Top Songs actual en tiempo real (canciones que suenan HOY, sin importar el año)."""
+    top_tracks = {}
+    for pais in paises:
+        url = f"https://itunes.apple.com/{pais}/rss/topsongs/limit={limite}/json"
+        try:
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            entries = resp.json().get("feed", {}).get("entry", [])
+            for rank_idx, entry in enumerate(entries, start=1):
+                track_id = str(entry.get("id", {}).get("attributes", {}).get("im:id", ""))
+                if not track_id:
+                    continue
+                # Buscar URL de preview dentro de los links de la entrada RSS
+                preview_url = ""
+                for link in entry.get("link", []):
+                    attrs = link.get("attributes", {})
+                    if attrs.get("type") == "audio/x-m4a" or "audio" in attrs.get("type", ""):
+                        preview_url = attrs.get("href", "")
+                        break
+
+                if track_id not in top_tracks:
+                    top_tracks[track_id] = {
+                        "track_id": track_id,
+                        "titulo": entry.get("im:name", {}).get("label", ""),
+                        "artista": entry.get("im:artist", {}).get("label", ""),
+                        "genero": entry.get("category", {}).get("attributes", {}).get("label", ""),
+                        "release_date": entry.get("im:releaseDate", {}).get("label", ""),
+                        "preview_url": preview_url,
+                        "mejor_rank_chart": rank_idx,
+                        "pais_chart": pais.upper(),
+                    }
+            print(f"Chart activo {pais.upper()}: {len(entries)} canciones leídas.")
+            time.sleep(0.4)
+        except Exception as e:
+            print(f"Error leyendo chart RSS ({pais}): {e}")
+    return top_tracks
+
+
+def obtener_estrenos_recientes(terminos: list[str], limite_por_termino: int = 40) -> list[dict]:
+    """Consulta canciones recientes en iTunes Search API para poblar estrenos 2025-2026."""
     resultados = []
     for termino in terminos:
         url = "https://itunes.apple.com/search"
@@ -69,58 +107,102 @@ def obtener_lanzamientos_itunes(terminos: list[str], limite_por_termino: int = 2
         try:
             resp = requests.get(url, params=params, timeout=15)
             resp.raise_for_status()
-            data = resp.json().get("results", [])
-            print(f"Término '{termino}': {len(data)} canciones encontradas.")
-            resultados.extend(data)
-            time.sleep(0.5)
+            resultados.extend(resp.json().get("results", []))
+            time.sleep(0.4)
         except Exception as e:
             print(f"Error consultando iTunes ({termino}): {e}")
     return resultados
 
 
 def main():
+    hoy = datetime.now(timezone.utc)
+
+    # 1. Consultar qué canciones están sonando HOY en los Top Charts (US, PE, MX)
+    top_activos = obtener_top_charts_activos(paises=["us", "pe", "mx"], limite=100)
+    ids_top_hoy = set(top_activos.keys())
+
+    # 2. Cargar dataset previo y depurar canciones antiguas (< 2025) que NO estén en el Top activo hoy
     if os.path.exists(PARQUET_PATH):
         df_existente = pd.read_parquet(PARQUET_PATH)
+        if not df_existente.empty:
+            es_reciente = pd.to_datetime(df_existente["release_date"], utc=True, errors="coerce").dt.year >= 2025
+            es_top_hoy = df_existente["track_id"].astype(str).isin(ids_top_hoy)
+            df_existente = df_existente[es_reciente | es_top_hoy].copy()
+            # Actualizar etiqueta a 1 si una canción previa entró hoy al Top activo
+            df_existente.loc[es_top_hoy, "is_viral_30d"] = 1.0
     else:
         df_existente = pd.DataFrame()
 
     ids_existentes = set(df_existente["track_id"].astype(str).tolist()) if not df_existente.empty else set()
-
-    # Términos de búsqueda para capturar lanzamientos recientes y hits 2025-2026
-    terminos = ["pop 2026", "reggaeton 2026", "latin hits 2026", "viral hits 2025", "indie pop 2026"]
-    pistas = obtener_lanzamientos_itunes(terminos, limite_por_termino=20)
     nuevos_registros = []
-    hoy = datetime.now(timezone.utc)
 
-    for pista in pistas:
-        track_id = str(pista.get("trackId", ""))
-        if not track_id or track_id in ids_existentes:
+    # 3. Procesar Fuente A: Canciones en el Top Chart Activo Hoy (incluye catálogo vigente como 2017 si sigue sonando)
+    for track_id, info in top_activos.items():
+        if track_id in ids_existentes:
             continue
 
-        preview_url = pista.get("previewUrl")
-        acusticas = extraer_features_acusticas(preview_url)
+        acusticas = extraer_features_acusticas(info["preview_url"])
         if not acusticas:
+            continue
+
+        try:
+            release_dt = pd.to_datetime(info["release_date"], utc=True)
+            dias_desde_estreno = (hoy - release_dt).days
+            cohorte = "Estreno_2025_2026" if release_dt.year >= 2025 else "Catalogo_Vigente_Hoy"
+        except Exception:
+            dias_desde_estreno = 0
+            cohorte = "Top_Activo_Hoy"
+
+        nuevos_registros.append({
+            "track_id": track_id,
+            "titulo": info["titulo"],
+            "artista": info["artista"],
+            "genero": info["genero"],
+            "release_date": info["release_date"],
+            "fecha_captura": hoy.isoformat(),
+            "dias_desde_estreno": dias_desde_estreno,
+            "cohorte": cohorte,
+            "is_viral_30d": 1.0,  # Confirmado: suena hoy en Top Charts
+            **acusticas,
+        })
+        ids_existentes.add(track_id)
+
+    # 4. Procesar Fuente B: Estrenos 2025-2026 (para tener tanto no-virales como estrenos recientes a predecir)
+    terminos = [
+        "pop 2026", "reggaeton 2026", "latin 2026", "trap 2026", "indie 2026",
+        "hip hop 2026", "electronic 2026", "r&b 2026", "rock 2026", "salsa 2026",
+        "pop 2025", "reggaeton 2025", "latin 2025", "urban 2025"
+    ]
+    estrenos = obtener_estrenos_recientes(terminos, limite_por_termino=40)
+
+    for pista in estrenos:
+        track_id = str(pista.get("trackId", ""))
+        if not track_id or track_id in ids_existentes:
             continue
 
         release_str = pista.get("releaseDate", "")
         try:
             release_dt = pd.to_datetime(release_str, utc=True)
+            # Solo aceptar lanzamientos de 2025 o 2026 si no están en el Top Chart activo
+            if release_dt.year < 2025:
+                continue
             dias_desde_estreno = (hoy - release_dt).days
         except Exception:
-            dias_desde_estreno = 0
+            continue
 
-        # Proxy de viralidad al día 30 basado en presencia en top charts/relevancia de catálogo
-        track_count = int(pista.get("trackCount", 1))
-        track_number = int(pista.get("trackNumber", 1))
-        es_single_o_lead = 1 if (track_count <= 3 or track_number <= 2) else 0
+        acusticas = extraer_features_acusticas(pista.get("previewUrl"))
+        if not acusticas:
+            continue
 
-        if dias_desde_estreno >= 30:
-            # Etiquetado para cohorte histórica madura (>30 días)
-            is_viral = 1 if (es_single_o_lead == 1 and acusticas["rms_energy_mean"] > 0.12) else 0
+        # Si está en Top Chart hoy -> 1.0; si tiene >= 30 días fuera del Top -> 0.0; si tiene < 30 días -> NaN (a predecir)
+        if track_id in ids_top_hoy:
+            is_viral = 1.0
+        elif dias_desde_estreno >= 30:
+            is_viral = 0.0
         else:
             is_viral = np.nan
 
-        registro = {
+        nuevos_registros.append({
             "track_id": track_id,
             "titulo": pista.get("trackName", ""),
             "artista": pista.get("artistName", ""),
@@ -128,12 +210,10 @@ def main():
             "release_date": release_str,
             "fecha_captura": hoy.isoformat(),
             "dias_desde_estreno": dias_desde_estreno,
-            "duracion_seg": round(pista.get("trackTimeMillis", 0) / 1000, 2),
-            "is_single_lead": es_single_o_lead,
+            "cohorte": "Estreno_2025_2026",
             "is_viral_30d": is_viral,
             **acusticas,
-        }
-        nuevos_registros.append(registro)
+        })
         ids_existentes.add(track_id)
 
     if nuevos_registros:
@@ -142,10 +222,13 @@ def main():
     else:
         df_total = df_existente
 
-    # Siempre guardar el archivo (incluso si está vacío) para evitar error en git add
     df_total.to_parquet(PARQUET_PATH, index=False)
-    print(f"Proceso finalizado. Nuevos: {len(nuevos_registros)} | Total acumulado: {len(df_total)}")
+    print(f"Finalizado. Nuevos: {len(nuevos_registros)} | Total acumulado: {len(df_total)}")
+    if not df_total.empty:
+        print(df_total["cohorte"].value_counts())
+        print(df_total["is_viral_30d"].value_counts(dropna=False))
 
 
 if __name__ == "__main__":
     main()
+
