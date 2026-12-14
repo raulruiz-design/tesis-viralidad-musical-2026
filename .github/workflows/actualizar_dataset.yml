@@ -1,1 +1,38 @@
+name: Actualizacion Semanal Dataset Viralidad 2026
 
+on:
+  schedule:
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ejecutar-etl:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias de audio y datos
+        run: |
+          sudo apt-get update && sudo apt-get install -y libsndfile1 ffmpeg
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ejecutar pipeline de extracción acústica (Librosa)
+        run: python etl_pipeline.py
+
+      - name: Guardar dataset actualizado en el repositorio
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data/dataset_viralidad_2026.parquet
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: actualizacion dataset musical" && git push)
